@@ -1,0 +1,22 @@
+# 忽略环境配置文件
+env_config.json
+environment_*.json
+
+# 忽略 Python 编译产物
+__pycache__/
+*.pyc
+.resale_config.json
+presale_config.json
+
+.idea/
+logs/
+.venv/
+.DS_Store
+
+# 本地运行文件（可能包含账号 Cookie、通知 Token、代理 API 密钥）
+.tmp/
+config/
+webui/logs/
+webui/.cppticketer.state.json
+webui/.ranarun.state.json
+tasks/

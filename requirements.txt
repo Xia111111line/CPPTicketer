@@ -1,0 +1,33 @@
+# Web框架
+Flask==3.0.3
+Flask-Cors==4.0.0
+Werkzeug==3.1.8
+
+# HTTP请求
+requests==2.33.1
+requests[socks]==2.33.1
+urllib3==2.6.3
+certifi==2026.11.20
+charset-normalizer==3.4.7
+idna==3.11
+PySocks==1.7.1
+brotli==1.2.1
+curl-cffi==0.17.1
+cffi==2.1.1
+pycparser==3.12
+
+# 终端UI
+rich==14.3.3
+Pygments==2.20.0
+markdown-it-py==4.0.0
+mdurl==0.1.2
+
+# 加密
+pycryptodome==3.23.0
+
+# 其他工具
+click==8.3.2
+Jinja2==3.1.6
+MarkupSafe==3.0.3
+itsdangerous==2.2.0
+random-user-agent==1.0.1
