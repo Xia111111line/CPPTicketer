@@ -1,7 +1,6 @@
 #读取envinfo.json文件，获取可用的所有环境变量
 import json
 import random
-import random_user_agent
 import os
 from utils.textparser.ua import generate_ua
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

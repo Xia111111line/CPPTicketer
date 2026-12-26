@@ -1,68 +1,34 @@
-#!/usr/bin/env python3
-"""
-CPPticketer WebUI 服务器启动脚本
-"""
+"""CPPTicketer command-line entry point."""
 import argparse
 import sys
-import os
+from pathlib import Path
 
-# 添加项目根目录到路径
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-from webui.app import run_webui
+from webui.version import VERSION
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description='CPPticketer WebUI - ALLCPP购票助手Web界面',
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-示例:
-  python webui_server.py                    # 默认启动，绑定 127.0.0.1:5000
-  python webui_server.py --host 127.0.0.1   # 只绑定本地地址
-  python webui_server.py --port 8080        # 使用8080端口
-  python webui_server.py --debug            # 调试模式
-        """
-    )
-
-    parser.add_argument(
-        '--host',
-        default='127.0.0.1',
-        help='绑定的IP地址 (默认: 127.0.0.1，仅本机可访问)'
-    )
-
-    parser.add_argument(
-        '--port',
-        type=int,
-        default=5000,
-        help='绑定的端口号 (默认: 5000)'
-    )
-
-    parser.add_argument(
-        '--debug',
-        action='store_true',
-        help='启用调试模式 (自动重载代码，显示详细错误)'
-    )
-
+    parser = argparse.ArgumentParser(description="CPPTicketer 本地票务工作台")
+    parser.add_argument("--host", default="127.0.0.1", help="仅限本机回环地址")
+    parser.add_argument("--port", type=int, default=5000)
+    parser.add_argument("--debug", action="store_true", help="详细日志，不启用重载与交互调试")
+    parser.add_argument("--check", action="store_true", help="自检后退出，不启动任务")
+    parser.add_argument("--version", action="version", version=VERSION)
     args = parser.parse_args()
-
-    print(f"""
-╔══════════════════════════════════════════════════════════════╗
-║                CPPticketer WebUI 服务器                      ║
-╠══════════════════════════════════════════════════════════════╣
-║  访问地址: http://{args.host}:{args.port:<5}                    ║
-║  调试模式: {'开启' if args.debug else '关闭':<10}                      ║
-╚══════════════════════════════════════════════════════════════╝
-
-按 Ctrl+C 停止服务器
-""")
-
+    from infrastructure.preflight import check
     try:
+        check(Path(__file__).resolve().parent, args.host, args.port)
+        if args.check:
+            print(f"CPPTicketer {VERSION} 自检通过")
+            return
+        from webui.app import run_webui
+        print(f"CPPTicketer {VERSION} · http://{args.host}:{args.port}", flush=True)
         run_webui(host=args.host, port=args.port, debug=args.debug)
     except KeyboardInterrupt:
-        print("\n\n服务器已停止")
-        sys.exit(0)
+        print("服务已停止")
+    except (RuntimeError, ValueError, OSError, ImportError) as exc:
+        print(f"启动失败：{exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

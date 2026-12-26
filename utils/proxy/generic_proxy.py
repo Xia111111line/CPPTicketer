@@ -451,10 +451,10 @@ def test_proxy_servers(servers: list[str] | str, timeout: float = 8,
                 "proxy": mask_proxy_url(proxy), "success": response.status_code < 500,
                 "latency_ms": elapsed, "status_code": response.status_code, "error": "",
             }
-        except Exception as exc:
+        except Exception:
             return {
                 "proxy": mask_proxy_url(proxy), "success": False, "latency_ms": 0,
-                "status_code": None, "error": str(exc)[:180],
+                "status_code": None, "error": "连接失败",
             }
         finally:
             session.close()

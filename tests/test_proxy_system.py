@@ -205,7 +205,7 @@ class ProxyApiTests(unittest.TestCase):
         self.patch.start()
         from webui.app import create_app
 
-        self.client = create_app().test_client()
+        self.client = create_app(data_root=self.root, testing=True).test_client()
 
     def tearDown(self):
         self.patch.stop()
@@ -227,7 +227,16 @@ class ProxyApiTests(unittest.TestCase):
         self.assertEqual(saved.status_code, 200, saved.get_json())
         self.assertEqual(len(saved.get_json()["data"]["servers"]), 2)
         got = self.client.get("/api/process/proxy_config").get_json()["data"]
-        self.assertEqual(got["servers"], ["http://user:pass@1.2.3.4:8080", "socks5://5.6.7.8:1080"])
+        self.assertNotIn("user:pass", str(got))
+        self.assertNotIn("count=2", str(saved.get_json()))
+        self.assertNotIn("user:pass", str(self.client.get("/api/process/global_config").get_json()))
+        self.assertTrue(got["servers"][0].startswith("[已保存-"))
+        self.assertEqual(got["servers"][1], "socks5://5.6.7.8:1080")
+        again = self.client.post("/api/process/proxy_config", json={"servers_text": "\n".join(got["servers"])})
+        self.assertEqual(again.status_code, 200)
+        saved_config = json.loads((self.root / "config/global_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved_config["proxy"]["servers"][0], "http://user:pass@1.2.3.4:8080")
+        self.assertIn("count=2", saved_config["proxy"]["api_url"])
         self.assertEqual(got["api_protocol"], "socks5")
         self.assertTrue(got["enabled"])
 
@@ -244,7 +253,9 @@ class ProxyApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.get_json())
         data = response.get_json()["data"]
         self.assertEqual(data["direct_count"], 2)
-        self.assertEqual(data["servers"], ["http://user:pass@1.2.3.4:8080", "http://u2:p2@1.2.3.4:8080"])
+        self.assertEqual(len(set(data["servers"])), 2)
+        self.assertNotIn("user:pass", str(data))
+        self.assertNotIn("u2:p2", str(data))
 
         fake_results = [
             {"proxy": "http://us***@1.2.3.4:8080", "success": True, "latency_ms": 123,

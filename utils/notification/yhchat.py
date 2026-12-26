@@ -3,9 +3,11 @@
 用于发送抢票状态通知到云湖APP
 """
 import requests
-import json
 from typing import Optional
-from urllib.parse import urljoin
+import logging
+from infrastructure.logs import redact
+
+logger = logging.getLogger(__name__)
 
 
 class YHChatNotifier:
@@ -26,6 +28,13 @@ class YHChatNotifier:
         self.enabled = bool(token and recv_id)
     
     def _send_message(self, content_type: str, content: dict) -> bool:
+        if not self.enabled:
+            return False
+        sent = self._deliver(content_type, content)
+        logger.log(logging.INFO if sent else logging.WARNING, "云湖通知%s", "已发送" if sent else "未送达")
+        return sent
+
+    def _deliver(self, content_type: str, content: dict) -> bool:
         """
         发送消息
         :param content_type: 消息类型 (text/markdown/html)
@@ -48,7 +57,7 @@ class YHChatNotifier:
                 url,
                 headers={"Content-Type": "application/json; charset=utf-8"},
                 json=payload,
-                timeout=10
+                timeout=(3, 8), allow_redirects=False
             )
             
             if response.status_code == 200:
@@ -114,19 +123,8 @@ class YHChatNotifier:
                f"票种：{ticket_name}\n" \
                f"时间：{self._get_current_time()}"
         
-        if order_info:
-            text += f"\n订单：{order_info[:50]}..."
-        
-        buttons = []
-        if pay_url:
-            buttons.append([{
-                "text": "立即支付",
-                "actionType": 1,
-                "url": pay_url
-            }])
-        
-        return self.send_markdown(text, buttons if buttons else None)
-    
+        return self.send_markdown(text + "\n请在官方 App 核对订单并支付。")
+
     def notify_acl_blocked(self, ip: Optional[str] = None, 
                           wait_minutes: int = 10) -> bool:
         """
@@ -140,7 +138,7 @@ class YHChatNotifier:
         
         text += f"等待时间：{wait_minutes}分钟\n" \
                 f"开始时间：{self._get_current_time()}\n\n" \
-                f"系统将在{wait_minutes}分钟后自动恢复抢票"
+                f"请在官方 App 核对访问状态"
         
         return self.send_markdown(text)
     
@@ -150,7 +148,7 @@ class YHChatNotifier:
         """
         text = f"❌ **抢票异常**\n\n" \
                f"时间：{self._get_current_time()}\n" \
-               f"错误：{error_msg}"
+               f"错误：{redact(error_msg)}"
         
         return self.send_markdown(text)
     
@@ -163,12 +161,16 @@ class YHChatNotifier:
 
 def create_notifier_from_config(config: dict) -> YHChatNotifier:
     """
-    从配置创建通知器
-    :param config: 配置字典，包含 yhchat_token, yhchat_user_id 等
+    仅从本机服务端配置创建通知器
+    :param config: 兼容旧调用，忽略任务参数中的通知凭据
     :return: 通知器实例
     """
-    token = config.get("yhchat_token", "")
-    recv_id = config.get("yhchat_user_id", "")
-    recv_type = config.get("yhchat_recv_type", "user")
-    
-    return YHChatNotifier(token, recv_id, recv_type)
+    from utils.config import get_yhchat_config
+    try:
+        settings = get_yhchat_config(config.get("_data_root"))
+    except RuntimeError:
+        logger.warning("云湖通知配置读取失败")
+        return YHChatNotifier("", "")
+    if settings.get("enabled") is not True:
+        return YHChatNotifier("", "")
+    return YHChatNotifier(settings.get("token", ""), settings.get("user_id", ""))

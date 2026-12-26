@@ -1,16 +1,9 @@
-"""
-票务查询API
-"""
-import os
-import sys
-import json
+"""Ticket and event queries."""
 from flask import Blueprint, jsonify, request
-from webui.security import existing_env_file_path
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from services import queries
 
-ticket_bp = Blueprint('ticket', __name__)
-
+ticket_bp = Blueprint("ticket", __name__)
 
 # 城市列表
 CITIES = [
@@ -83,160 +76,24 @@ def get_cities():
     })
 
 
-@ticket_bp.route('/search', methods=['GET'])
+@ticket_bp.get("/search")
 def search_events():
-    """搜索活动"""
+    args = request.args
     try:
-        keyword = request.args.get('keyword', '')
-        city = request.args.get('city', '')
-        env_file = request.args.get('env_file', '')
-        page = request.args.get('page', 1, type=int)
-        size = request.args.get('size', 20, type=int)
-
-        if not keyword:
-            return jsonify({"success": False, "error": "缺少关键词"}), 400
-
-        # 所有查询都使用程序级全局代理；提供环境文件时同时带上账号 Cookie。
-        env = None
-        if env_file:
-            try:
-                file_path = existing_env_file_path(env_file)
-            except (ValueError, FileNotFoundError) as e:
-                return jsonify({"success": False, "error": str(e)}), 400
-            with open(file_path, "r", encoding="utf-8") as f:
-                env = json.load(f)
-
-        if env is not None:
-            from utils.env2sess import env_to_request_session
-            session = env_to_request_session(env)
-        else:
-            from utils.app_proxy import new_program_session
-            session = new_program_session()
-
-        results = search_event_with_session(session, keyword, city, page, size)
-
-        return jsonify({
-            "success": True,
-            "data": results
-        })
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+        page, size = int(args.get("page", "1")), int(args.get("size", "20"))
+    except ValueError as exc:
+        raise queries.QueryError(400, "invalid_input", "分页参数必须为整数") from exc
+    data = queries.search_events(args.get("env_file"), args.get("keyword", "").strip(),
+                                 args.get("city", ""), page, size)
+    return jsonify(success=True, data=data)
 
 
-def search_event_with_session(session, keyword: str, city: str = "", page: int = 1, size: int = 20) -> list:
-    """使用session搜索ALLCPP活动"""
-    try:
-        from utils.urls import BASE_URL_WEB
-        url = f"{BASE_URL_WEB}allcpp/event/eventMainListV2.do"
-        params = {
-            "city": city if city else "",
-            "isWannaGo": 0,
-            "keyword": keyword if keyword else "",
-            "pageNo": page,
-            "pageSize": size,
-            "sort": 1
-        }
-
-        response = session.get(url, params=params, timeout=10)
-        response.raise_for_status()
-
-        result = response.json()
-
-        if result.get("isSuccess"):
-            # API返回的是 list 字段，不是 eventMainList
-            event_list = result.get("result", {}).get("list", [])
-            return event_list
-        else:
-            return []
-    except Exception as e:
-        print(f"搜索活动失败: {e}")
-        return []
-
-
-@ticket_bp.route('/event_detail', methods=['GET'])
+@ticket_bp.get("/event_detail")
 def get_event_detail():
-    """获取活动详情"""
-    try:
-        event_id = request.args.get('event_id')
-        env_file = request.args.get('env_file')
-
-        if not event_id:
-            return jsonify({"success": False, "error": "缺少活动ID"}), 400
-
-        try:
-            file_path = existing_env_file_path(env_file)
-        except (ValueError, FileNotFoundError) as e:
-            return jsonify({"success": False, "error": str(e)}), 400
-
-        with open(file_path, "r", encoding="utf-8") as f:
-            env = json.load(f)
-
-        from utils.env2sess import env_to_request_session
-        from utils.ticket.check import get_ticket_type_list
-
-        session = env_to_request_session(env)
-        ticket_data = get_ticket_type_list(session, event_id, 0.5)
-
-        if not ticket_data:
-            return jsonify({"success": False, "error": "获取票种信息失败"}), 500
-
-        # 解析票种列表
-        ticket_list = []
-        if "result" in ticket_data and ticket_data.get("isSuccess"):
-            ticket_list = ticket_data.get("result", {}).get("ticketTypeList", [])
-        else:
-            ticket_list = ticket_data.get("ticketTypeList", [])
-
-        # 格式化票种信息
-        formatted_tickets = []
-        for ticket in ticket_list:
-            formatted_tickets.append({
-                "id": ticket.get("id"),
-                "name": ticket.get("ticketName") or ticket.get("name", ""),
-                "square": ticket.get("square", ""),
-                "price": ticket.get("ticketPrice") or ticket.get("price", 0),
-                "remainder": ticket.get("remainderNum", 0),
-                "purchase_limit": ticket.get("purchaseNum", 0),
-                "is_real_name": ticket.get("realnameAuth") or ticket.get("isRealName", False),
-                "sell_start_time": ticket.get("sellStartTime", 0),
-                "sell_end_time": ticket.get("sellEndTime", 0),
-                "description": ticket.get("ticketDescription", "")
-            })
-
-        return jsonify({
-            "success": True,
-            "data": {
-                "event": ticket_data.get("ticketMain", {}),
-                "tickets": formatted_tickets
-            }
-        })
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    return jsonify(success=True, data=queries.event_tickets(
+        request.args.get("env_file"), request.args.get("event_id")))
 
 
-@ticket_bp.route('/purchasers', methods=['GET'])
+@ticket_bp.get("/purchasers")
 def get_purchasers():
-    """获取购买人列表"""
-    try:
-        env_file = request.args.get('env_file')
-
-        try:
-            file_path = existing_env_file_path(env_file)
-        except (ValueError, FileNotFoundError) as e:
-            return jsonify({"success": False, "error": str(e)}), 400
-
-        with open(file_path, "r", encoding="utf-8") as f:
-            env = json.load(f)
-
-        from utils.env2sess import env_to_request_session
-        from utils.ticket.check import get_purchaser_list
-
-        session = env_to_request_session(env)
-        purchasers = get_purchaser_list(session)
-
-        return jsonify({
-            "success": True,
-            "data": purchasers
-        })
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    return jsonify(success=True, data=queries.purchasers(request.args.get("env_file")))

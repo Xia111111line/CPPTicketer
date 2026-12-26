@@ -4,12 +4,16 @@ from __future__ import annotations
 import atexit
 import logging
 import threading
-import time
 from datetime import datetime
 from typing import Any
 
-from webui.process_manager import process_manager as default_process_manager
-from webui.task_store import ACTIVE_STATUSES, TaskStore, get_task_store, iso_now, now_ms
+from infrastructure.logs import redact
+from scheduler.ownership import SchedulerLock
+from scheduler.schema import target_count
+from webui.process_manager import TERMINAL, process_manager as default_process_manager
+from webui.task_store import (
+    ACTIVE_STATUSES, CONFIRM_STATUSES, READY_STATES, TaskStore, get_task_store, iso_now,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -27,62 +31,79 @@ STATUS_LABELS = {
     "success": "成功",
     "error": "异常",
     "interrupted": "已中断",
+    "stopping": "停止中",
+    "partial_success": "部分成功",
+    "needs_review": "待核对",
 }
+
+
+def _ids(task_ids):
+    ids = list(dict.fromkeys(str(item) for item in task_ids if item))
+    if not ids:
+        raise ValueError("请先选择任务")
+    return ids
 
 
 class TaskScheduler:
     def __init__(self, store: TaskStore | None = None, process_manager: Any = None, clock=None):
         self.store = store or get_task_store()
         self.process_manager = process_manager or default_process_manager
-        self.clock = clock or now_ms
+        self.clock = clock or self.store.clock
         self._lock = threading.RLock()
+        self._owner = SchedulerLock(self.store.db_path.parent)
+        self._owns_data = False
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._atexit_registered = False
 
-    # ------------------------------------------------------------------ lifecycle
     def start(self) -> None:
         with self._lock:
             if self._thread and self._thread.is_alive():
                 return
-            self.reconcile_startup()
-            self._stop_event.clear()
-            self._thread = threading.Thread(
-                target=self._run_loop,
-                name="cppticketer-task-scheduler",
-                daemon=True,
-            )
-            self._thread.start()
+            self._owner.acquire()
+            try:
+                self.reconcile_startup()
+                self._stop_event.clear()
+                self._thread = threading.Thread(
+                    target=self._run_loop, name="cppticketer-task-scheduler", daemon=True,
+                )
+                self._thread.start()
+                self._owns_data = True
+            except BaseException:
+                self._owner.release()
+                raise
             if not self._atexit_registered:
-                atexit.register(self.shutdown_active_tasks)
+                atexit.register(self.shutdown)
                 self._atexit_registered = True
 
-    def stop(self) -> None:
+    def shutdown(self) -> None:
+        """Prevent new starts, preserve future queues and verify all workers exit."""
         self._stop_event.set()
         if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=2)
+            self._thread.join()
+        with self._lock:
+            if not self._owns_data:
+                return
+            self.shutdown_active_tasks()
+            self._owner.release()
+            self._owns_data = False
+            if self._atexit_registered:
+                atexit.unregister(self.shutdown)
+                self._atexit_registered = False
+
+    stop = shutdown
 
     def shutdown_active_tasks(self) -> None:
-        """On normal WebUI exit, stop owned workers but keep queued JSONs and schedules."""
         with self._lock:
-            for task in self.store.list_tasks():
-                if task.get("status") not in ACTIVE_STATUSES:
-                    continue
-                task_id = task.get("task_id")
-                process_id = task.get("process_id")
-                if process_id:
-                    try:
-                        self.process_manager.stop_process(process_id)
-                    except Exception:
-                        logger.exception("Failed to stop task worker during WebUI shutdown")
-                if task_id:
-                    self.store.update_runtime(
-                        task_id,
-                        status="interrupted",
-                        message="WebUI 已关闭导致任务中断，请核对订单后手动决定是否启动",
-                        pid=None,
-                        ended_at=iso_now(),
-                    )
+            self._sync_processes()
+            failed = []
+            active = self.store.list_tasks(ACTIVE_STATUSES)
+            self._signal_batch(active)
+            for task in active:
+                if not self._stop_worker(task, shutting_down=True):
+                    failed.append(task["task_id"])
+            if failed:
+                raise RuntimeError("部分进程尚未确认退出，请检查任务状态")
 
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -102,174 +123,78 @@ class TaskScheduler:
     @staticmethod
     def _safe_message(text: Any, limit: int = 220) -> str:
         message = str(text or "").strip().replace("\r", " ").replace("\n", " ")
-        return message[:limit]
+        return redact(message)[:limit]
 
-    # ------------------------------------------------------------------ startup/recovery
     def reconcile_startup(self, now_ms_value: int | None = None) -> None:
-        """Recover durable records after a WebUI restart; never auto-repeat uncertain orders."""
         current = self.clock() if now_ms_value is None else int(now_ms_value)
         with self._lock:
-            for task in self.store.list_tasks():
-                status = task.get("status")
-                task_id = task.get("task_id")
-                if not task_id:
-                    continue
-                if status in ("starting", "waiting", "running"):
-                    self.store.update_runtime(
-                        task_id,
-                        status="interrupted",
-                        message="WebUI 重启导致任务中断，请核对订单后再决定是否重新启动",
-                        pid=None,
-                        ended_at=iso_now(),
-                    )
-                elif status == "queued":
-                    scheduled = task.get("scheduled_start_ms")
-                    if not scheduled or int(scheduled) <= current:
-                        self.store.update_runtime(
-                            task_id,
-                            status="interrupted",
-                            message="WebUI 重启时已错过计划时间，未自动启动，请核对后手动启动",
-                            pid=None,
-                            ended_at=iso_now(),
-                        )
-                    else:
-                        # Future queued tasks stay queued and are restored to the scheduler.
+            for task in self.store.list_tasks(ACTIVE_STATUSES | {"queued"}):
+                if task["status"] == "queued":
+                    if (task.get("scheduled_start_ms") or 0) > current:
                         if task.get("process_id") or task.get("pid"):
                             self.store.update_runtime(
-                                task_id,
-                                process_id=None,
-                                pid=None,
-                                message=f"已从磁盘恢复排队，计划于 {self._local_time(scheduled)} 开抢",
+                                task["task_id"], expected=task, process_id=None, pid=None,
                             )
-
-    # ------------------------------------------------------------------ process sync
-    def _process_infos(self) -> dict[str, Any]:
-        try:
-            items = self.process_manager.get_all_processes()
-        except Exception:
-            logger.exception("Failed to read process list")
-            return {}
-        return {str(item.id): item for item in items}
-
-    def _log_tail_for_task(self, task: dict, limit: int = 8000) -> str:
-        process_id = task.get("process_id")
-        if not process_id:
-            return ""
-        path = self.store.root / "webui" / "logs" / f"{task.get('mode', 'presale')}_{process_id}.log"
-        try:
-            if not path.is_file():
-                return ""
-            return path.read_text(encoding="utf-8", errors="replace")[-limit:]
-        except Exception:
-            return ""
-
-    def _classify_finished_task(self, task: dict) -> tuple[str, str]:
-        log_tail = self._log_tail_for_task(task)
-        for line in reversed(log_tail.splitlines()):
-            stripped = line.strip()
-            if "进程异常" in stripped:
-                return "error", self._safe_message(stripped)
-            if "错误:" in stripped:
-                return "error", self._safe_message(stripped)
-            if "抢票结束，未成功" in stripped:
-                return "error", "任务结束，未抢到票"
-        return "stopped", "任务已停止"
-
-    def _sync_processes(self, current: int | None = None) -> None:
-        infos = self._process_infos()
-        for task in self.store.list_tasks():
-            task_id = task.get("task_id")
-            status = task.get("status")
-            if not task_id or status not in ACTIVE_STATUSES:
-                continue
-
-            process_id = task.get("process_id")
-            info = infos.get(str(process_id)) if process_id else None
-            if info is None:
-                self.store.update_runtime(
-                    task_id,
-                    status="interrupted",
-                    message="任务进程已不在管理中，请查看日志并核对订单",
-                    pid=None,
-                    ended_at=iso_now(),
-                )
-                continue
-
-            pi_status = getattr(info, "status", "")
-            pi_message = self._safe_message(getattr(info, "message", ""))
-            pi_pid = getattr(info, "pid", None)
-
-            if pi_status == "success":
-                self.store.update_runtime(
-                    task_id,
-                    status="success",
-                    message="抢票成功，请查看日志或支付链接",
-                    pid=pi_pid,
-                    ended_at=iso_now(),
-                )
-                continue
-
-            if pi_status in ("stopped", "error"):
-                if pi_status == "error":
-                    final_status, final_message = "error", pi_message or "任务异常"
-                else:
-                    final_status, final_message = self._classify_finished_task(task)
-                self.store.update_runtime(
-                    task_id,
-                    status=final_status,
-                    message=final_message,
-                    pid=pi_pid,
-                    ended_at=iso_now(),
-                )
-                continue
-
-            if pi_status in ("running", "starting"):
-                if "等待开售中" in pi_message or "即将开抢" in pi_message:
-                    new_status = "waiting"
-                    new_message = pi_message
-                elif "正在抢票中" in pi_message:
-                    new_status = "running"
-                    new_message = "正在抢票中"
-                elif status == "starting" and not pi_message:
-                    log_tail = self._log_tail_for_task(task, 4000)
-                    if not any(marker in log_tail for marker in (
-                            "开始检测余票", "开始抢票", "次下单", "[状态] 等待中")):
-                        # Worker has just been launched; wait for its first meaningful log.
-                        if pi_pid != task.get("pid"):
-                            self.store.update_runtime(task_id, pid=pi_pid)
                         continue
-                    new_status = "running"
-                    new_message = "正在抢票中"
+                    message, reason = "已错过计划时间，请重新选择时间", "missed_schedule"
                 else:
-                    new_status = "running"
-                    new_message = pi_message or "正在抢票中"
-                if (new_status != status or new_message != (task.get("message") or "")
-                        or pi_pid != task.get("pid")):
-                    self.store.update_runtime(
-                        task_id,
-                        status=new_status,
-                        message=new_message,
-                        pid=pi_pid,
-                    )
+                    message, reason = "WebUI 重启导致任务中断，请核对订单", "server_restart"
+                self.store.update_runtime(
+                    task["task_id"], expected=task, status="interrupted", message=message,
+                    end_reason=reason, pid=None, ended_at=iso_now(),
+                )
 
-    # ------------------------------------------------------------------ launch
+    def _sync_processes(self) -> None:
+        try:
+            infos = {item.id: item for item in self.process_manager.get_all_processes()}
+        except Exception:
+            # Absence and failure to read a snapshot have different meanings.
+            logger.exception("Failed to read process list")
+            return
+        for task in self.store.list_tasks(ACTIVE_STATUSES):
+            info = infos.get(task["process_id"])
+            if info is None:
+                if task["status"] != "stopping":
+                    self.store.update_runtime(
+                        task["task_id"], expected=task, status="needs_review",
+                        message="进程状态未知，请先核对订单", end_reason="process_missing",
+                        pid=None, ended_at=iso_now(),
+                    )
+                continue
+            self._sync_one(task, info)
+
+    def _sync_one(self, task, info):
+        status = info.status
+        if status not in ACTIVE_STATUSES | TERMINAL:
+            return
+        if task["status"] == "stopping" and status in ACTIVE_STATUSES:
+            return
+        fields = {
+            "status": status, "pid": info.pid,
+            "completed_count": info.completed_count, "target_count": info.target_count,
+            "message": self._safe_message(info.message) or STATUS_LABELS[status],
+        }
+        if status in TERMINAL:
+            fields.update(pid=None, ended_at=iso_now(),
+                          end_reason=self._safe_message(info.end_reason or status))
+        if any(task.get(key) != value for key, value in fields.items()):
+            self.store.update_runtime(task["task_id"], expected=task, **fields)
+
     def build_worker_config(self, task: dict, scheduled_start_ms: int | None = None) -> dict:
         config = {
+            "_data_root": str(self.store.root),
             "env_file": task["env_file"],
+            "max_order_attempts": min(3, int(task.get("max_order_attempts", 3))),
             "event_id": task.get("event_id") or "",
             "ticket_id": task["ticket_id"],
             "purchaser_ids": ",".join(str(x) for x in task.get("purchaser_ids", [])),
             "debug_mode": bool(task.get("debug_mode", False)),
-            "aggressive_mode": bool(task.get("aggressive_mode", False)),
-            "aggressive_delay": int(task.get("aggressive_delay", 50)),
-            "aggressive_count": int(task.get("aggressive_count", 20)),
             "use_global_proxy": bool(task.get("use_global_proxy", True)),
         }
         if task.get("mode") == "presale":
             config.update({
                 "count": int(task.get("count", 1)),
                 "delay": int(task.get("delay", 150)),
-                "burst_delay": int(task.get("burst_delay", 70)),
                 "time_offset": float(task.get("time_offset", 0)),
                 "presale_mode": task.get("presale_mode", "merge"),
                 "manual_start_time_ms": int(scheduled_start_ms) if scheduled_start_ms else None,
@@ -279,293 +204,284 @@ class TaskScheduler:
                 "ticket_count": int(task.get("count", 1)),
                 "refresh_delay": float(task.get("refresh_delay", 1.0)),
                 "order_delay": int(task.get("order_delay", 100)),
-                "max_order_attempts": int(task.get("max_order_attempts", 10)),
                 "resale_mode": task.get("resale_mode", "merge"),
                 "stop_on_success": True,
             })
         return config
 
-    def _launch_task(self, task: dict, current: int | None = None,
-                     scheduled_start_ms: int | None = None,
-                     override_start_time_ms: int | None = None) -> tuple[dict | None, str | None]:
-        task_id = task.get("task_id")
-        if not task_id:
-            return None, "缺少任务 ID"
+    def _env_error(self, task):
         if task.get("record_error"):
-            return None, self._safe_message(task["record_error"])
+            return self._safe_message(task["record_error"])
+        if not task.get("event_id"):
+            return "请先编辑任务补充活动 ID，以便提交前核对票种"
+        info = self.store.env_info(task.get("env_file", ""))
+        if not info["exists"]:
+            return "环境文件不存在或配置无效"
+        if info["login_state"] not in READY_STATES:
+            return "环境未登录或已过期，请先登录"
+        return None
 
-        env_info = self.store.env_info(task.get("env_file", ""))
-        if not env_info.get("exists"):
-            message = "环境文件不存在，无法启动"
-            self.store.update_runtime(task_id, status="error", message=message, ended_at=iso_now(), pid=None)
-            return None, message
-        if env_info.get("login_state") != "logged_in":
-            message = "环境未登录或登录状态异常，请先登录后再启动"
-            self.store.update_runtime(task_id, status="error", message=message, ended_at=iso_now(), pid=None)
-            return None, message
-
-        worker_config = self.build_worker_config(task, scheduled_start_ms)
-        process_id = None
-        try:
-            process_id = self.process_manager.create_process(
-                task.get("name") or task_id,
-                task.get("mode") or "presale",
-                worker_config,
+    def _launch_task(self, task, scheduled_start_ms=None, override_start_time_ms=None):
+        task_id = task["task_id"]
+        error = self._env_error(task)
+        if error:
+            self.store.update_runtime(
+                task_id, expected=task, status="error", message=error, end_reason="invalid_env",
+                ended_at=iso_now(), pid=None,
             )
-            ok = self.process_manager.start_process(process_id)
-            if not ok:
-                info = self.process_manager.get_process(process_id)
-                message = self._safe_message(getattr(info, "message", "") or "启动进程失败")
-                self.store.update_runtime(task_id, status="error", message=message,
-                                          process_id=process_id, ended_at=iso_now(), pid=None)
-                return None, message
-            info = self.process_manager.get_process(process_id)
-            pid = getattr(info, "pid", None)
-        except Exception as exc:
-            logger.exception("Failed to launch task %s", task_id)
-            message = f"启动任务失败: {exc}"
-            self.store.update_runtime(task_id, status="error", message=message, ended_at=iso_now(), pid=None)
-            return None, message
+            return None, error
 
-        updated = self.store.update_runtime(
-            task_id,
-            status="starting",
-            message="已启动，正在初始化",
-            process_id=process_id,
-            pid=pid,
-            scheduled_start_ms=scheduled_start_ms,
-            override_start_time_ms=override_start_time_ms,
-            started_at=iso_now(),
-            ended_at=None,
+        # Commit the claim first. A stale queue snapshot or another scheduler
+        # cannot claim the same revision, even if the process fails to spawn.
+        claimed = self.store.update_runtime(
+            task_id, expected=task, status="starting", message="正在启动",
+            process_id=None, pid=None, scheduled_start_ms=scheduled_start_ms,
+            override_start_time_ms=override_start_time_ms, started_at=iso_now(),
+            ended_at=None, end_reason="", completed_count=0, target_count=target_count(task),
         )
-        return updated, None
+        if not claimed:
+            return None, "任务状态已变化，请刷新后检查"
+
+        process_id = None
+        attempted = False
+        try:
+            config = self.build_worker_config(task, scheduled_start_ms)
+            process_id = self.process_manager.create_process(task["name"], task["mode"], config)
+            reserved = self.store.update_runtime(task_id, expected=claimed, process_id=process_id)
+            if reserved is None:
+                raise RuntimeError("任务记录已变化")
+            attempted = True
+            if not self.process_manager.start_process(process_id):
+                attempted = False
+                raise RuntimeError("进程启动失败")
+            info = self.process_manager.get_process(process_id)
+            if info is None:
+                raise RuntimeError("进程信息不可用")
+            updated = self.store.update_runtime(
+                task_id, expected=reserved, pid=info.pid, message="已启动，正在初始化",
+            )
+            if updated is None:
+                raise RuntimeError("进程状态无法保存")
+            return updated, None
+        except Exception:
+            logger.exception("Failed to start or record worker for task %s", task_id)
+            stopped = True
+            if process_id:
+                try:
+                    stopped = self.process_manager.stop_process(process_id)
+                except Exception:
+                    stopped = False
+            if not stopped:
+                status, message = "stopping", "无法确认进程退出，请再次停止"
+            elif attempted:
+                status, message = "needs_review", "启动后状态写入失败，请核对订单"
+            else:
+                status, message = "error", "启动失败，请检查本地配置"
+            self.store.update_runtime(
+                task_id, status=status, message=message, process_id=process_id,
+                end_reason="start_failed", ended_at=iso_now() if stopped else None,
+            )
+            return None, message
 
     def _launch_due_queued(self, current: int) -> None:
-        for task in self.store.list_tasks():
-            if task.get("status") != "queued":
+        for task in self.store.list_tasks({"queued"}):
+            scheduled = task["scheduled_start_ms"]
+            lead = 0
+            if task.get("mode") == "presale":
+                lead = max(PRESALE_LEAD_MS, int(1000 * task.get("time_offset", 0)))
+            if scheduled and current < scheduled - lead:
                 continue
-            task_id = task.get("task_id")
-            scheduled = task.get("scheduled_start_ms")
-            if not task_id or not scheduled:
-                if task_id:
-                    self.store.update_runtime(
-                        task_id, status="interrupted",
-                        message="排程信息不完整，未自动启动", pid=None, ended_at=iso_now(),
-                    )
-                continue
-            scheduled = int(scheduled)
-            lead = PRESALE_LEAD_MS if task.get("mode") == "presale" else 0
-            if current < scheduled - lead:
-                continue
-            if current > scheduled + MISSED_GRACE_MS:
+            if not scheduled or current > scheduled + MISSED_GRACE_MS:
                 self.store.update_runtime(
-                    task_id, status="interrupted",
-                    message="已错过计划开抢时间，未自动启动，请核对订单后手动决定是否启动",
+                    task["task_id"], expected=task, status="interrupted",
+                    message="计划时间无效或已经错过，请重新选择", end_reason="missed_schedule",
                     pid=None, ended_at=iso_now(),
                 )
                 continue
-            self._launch_task(
-                task,
-                current=current,
-                scheduled_start_ms=scheduled,
-                override_start_time_ms=task.get("override_start_time_ms"),
-            )
+            self._launch_task(task, scheduled, task["override_start_time_ms"])
 
-    # ------------------------------------------------------------------ public tick
     def tick_once(self, now_ms_value: int | None = None, launch: bool = True) -> None:
         current = self.clock() if now_ms_value is None else int(now_ms_value)
         with self._lock:
-            self._sync_processes(current)
-            if launch:
+            self._sync_processes()
+            if launch and not self._stop_event.is_set():
                 self._launch_due_queued(current)
 
-    # ------------------------------------------------------------------ task actions
     def start_tasks(self, task_ids: list[str], override_start_time_ms: int | None = None,
-                    write_back: bool = False, now_ms_value: int | None = None) -> dict:
+                    write_back: bool = False, now_ms_value: int | None = None,
+                    confirm_restart: bool = False, expected_revisions: dict | None = None) -> dict:
         current = self.clock() if now_ms_value is None else int(now_ms_value)
         override = None
         if override_start_time_ms not in (None, ""):
             try:
                 override = int(override_start_time_ms)
-            except (TypeError, ValueError):
+                self._local_time(override)
+            except (TypeError, ValueError, OverflowError, OSError):
                 raise ValueError("统一抢票时间格式不正确")
             if override <= current:
                 raise ValueError("统一抢票时间必须晚于当前时间")
         if write_back and override is None:
             raise ValueError("勾选写回时必须填写统一抢票时间")
+        if expected_revisions is not None and not isinstance(expected_revisions, dict):
+            raise ValueError("任务版本格式无效")
 
-        result = {"started": [], "queued": [], "skipped": [], "errors": []}
-        ids = []
-        for raw in task_ids or []:
-            value = str(raw)
-            if value and value not in ids:
-                ids.append(value)
-        if not ids:
-            raise ValueError("请先选择任务")
-
+        result: dict[str, list[dict]] = {"started": [], "queued": [], "skipped": [], "errors": []}
         with self._lock:
-            self._sync_processes(current)
-            for task_id in ids:
+            if self._stop_event.is_set():
+                raise ValueError("调度器正在关闭")
+            self._sync_processes()
+            for task_id in _ids(task_ids):
                 task = self.store.get_task(task_id)
                 if not task:
                     result["errors"].append({"task_id": task_id, "error": "任务不存在"})
                     continue
-                if task.get("record_error"):
-                    result["errors"].append({"task_id": task_id, "error": task["record_error"]})
+                row = {"task_id": task_id, "name": task.get("name", "")}
+                if expected_revisions is not None and (
+                    type(expected_revisions.get(task_id)) is not int
+                    or expected_revisions[task_id] != task["revision"]
+                ):
+                    result["errors"].append({**row, "error": "任务已变化，请刷新后重新核对"})
                     continue
                 status = task.get("status")
-                if status in ACTIVE_STATUSES:
-                    result["skipped"].append({"task_id": task_id, "name": task.get("name", ""),
-                                              "reason": f"任务正在运行（{STATUS_LABELS.get(status, status)}）"})
+                if status in ACTIVE_STATUSES or (status == "queued" and override is None):
+                    result["skipped"].append({**row, "reason": STATUS_LABELS[status]})
                     continue
-                if status == "queued" and override is None:
-                    result["skipped"].append({"task_id": task_id, "name": task.get("name", ""),
-                                              "reason": "任务已排程，等待计划时间"})
+                if status in CONFIRM_STATUSES and not confirm_restart:
+                    result["errors"].append({**row, "error": "存在历史订单风险，请先核对后确认重启"})
                     continue
-
-                env_info = self.store.env_info(task.get("env_file", ""))
-                if not env_info.get("exists"):
-                    result["errors"].append({"task_id": task_id, "name": task.get("name", ""),
-                                              "error": "环境文件不存在"})
+                error = self._env_error(task)
+                if error:
+                    result["errors"].append({**row, "error": error})
                     continue
-                if env_info.get("login_state") != "logged_in":
-                    result["errors"].append({"task_id": task_id, "name": task.get("name", ""),
-                                              "error": "环境未登录或登录状态异常，请先登录"})
-                    continue
-
-                if write_back and override is not None:
-                    try:
-                        updated = self.store.set_start_time(task_id, override)
-                    except Exception as exc:
-                        result["errors"].append({"task_id": task_id, "name": task.get("name", ""),
-                                                  "error": str(exc)})
-                        continue
-                    if updated:
-                        task = updated
-                    else:
-                        result["errors"].append({"task_id": task_id, "error": "写入任务时间失败"})
-                        continue
 
                 effective = override if override is not None else task.get("start_time_ms")
-                if effective not in (None, ""):
-                    try:
-                        effective = int(effective)
-                    except (TypeError, ValueError):
-                        effective = None
-
-                if effective and effective > current:
-                    detail = (
-                        f"已排程，计划于 {self._local_time(effective)} 开抢"
-                        if task.get("mode") == "presale"
-                        else f"已排程，计划于 {self._local_time(effective)} 开始检测余票"
-                    )
-                    self.store.update_runtime(
-                        task_id,
-                        status="queued",
-                        message=detail,
-                        process_id=None,
-                        pid=None,
-                        scheduled_start_ms=effective,
-                        override_start_time_ms=override,
-                        started_at=None,
-                        ended_at=None,
-                    )
-                    result["queued"].append({
-                        "task_id": task_id, "name": task.get("name", ""),
-                        "scheduled_start_ms": effective,
-                        "scheduled_start_local": self._local_time(effective),
-                    })
+                if effective is not None and effective <= current:
+                    result["errors"].append({**row, "error": "抢票时间已过，请重新选择时间"})
                     continue
-
-                updated, error = self._launch_task(
-                    task,
-                    current=current,
-                    scheduled_start_ms=None,
-                    override_start_time_ms=None,
-                )
-                if error:
-                    result["errors"].append({"task_id": task_id, "name": task.get("name", ""),
-                                              "error": error})
-                elif updated:
-                    result["started"].append({
-                        "task_id": task_id, "name": updated.get("name", ""),
-                        "process_id": updated.get("process_id"),
+                if write_back and override is not None:
+                    try:
+                        task = self.store.set_start_time(task_id, override, expected_revision=task["revision"])
+                    except (ValueError, OSError):
+                        result["errors"].append({**row, "error": "写入任务时间失败"})
+                        continue
+                    if task.get("json_pending"):
+                        row["warning"] = "时间已写入数据库，请重新生成 JSON 文件"
+                if effective:
+                    local_time = self._local_time(effective)
+                    queued = self.store.update_runtime(
+                        task_id, expected=task, status="queued", message=f"已排程，计划于 {local_time} 启动",
+                        process_id=None, pid=None, scheduled_start_ms=effective,
+                        override_start_time_ms=override, started_at=None, ended_at=None,
+                        end_reason="", completed_count=0, target_count=target_count(task),
+                    )
+                    if not queued:
+                        result["errors"].append({**row, "error": "任务状态已变化，请刷新后检查"})
+                        continue
+                    result["queued"].append({
+                        **row, "scheduled_start_ms": effective, "scheduled_start_local": local_time,
                     })
+                else:
+                    updated, error = self._launch_task(task)
+                    if error:
+                        result["errors"].append({**row, "error": error})
+                    elif updated:
+                        result["started"].append({**row, "process_id": updated.get("process_id")})
 
-            # Presale tasks scheduled within the preheat window can be launched immediately.
             self._launch_due_queued(current)
-            self._sync_processes(current)
-
+            self._sync_processes()
         return result
 
+    def _signal_batch(self, tasks):
+        signal = getattr(self.process_manager, "request_stop", None)
+        if signal is not None:
+            try:
+                signal([t["process_id"] for t in tasks if t and t["status"] in ACTIVE_STATUSES])
+            except Exception:
+                # The per-worker path will still try to stop and verify each one.
+                logger.exception("Failed to signal all workers")
+
+    def _stop_worker(self, task, *, shutting_down=False) -> bool:
+        task_id = task["task_id"]
+        process_id = task.get("process_id")
+        stopping = self.store.update_runtime(
+            task_id, expected=task, status="stopping", message="正在停止",
+        )
+        if stopping is None:
+            return False
+        info = None
+        try:
+            if process_id and self.process_manager.stop_process(process_id):
+                info = self.process_manager.get_process(process_id)
+        except Exception:
+            logger.exception("Stop failed for task %s", task_id)
+        if info is None or info.status not in TERMINAL:
+            self.store.update_runtime(
+                task_id, expected=stopping, status="stopping",
+                message="无法确认进程已退出，请再次停止", end_reason="stop_failed",
+            )
+            return False
+        if info.status == "stopped" and shutting_down:
+            self.store.update_runtime(
+                task_id, expected=stopping, status="interrupted", pid=None, ended_at=iso_now(),
+                message="WebUI 已关闭，请核对订单", end_reason="shutdown",
+            )
+        else:
+            self._sync_one(stopping, info)
+        return True
+
     def stop_tasks(self, task_ids: list[str], now_ms_value: int | None = None) -> dict:
-        current = self.clock() if now_ms_value is None else int(now_ms_value)
-        result = {"stopped": [], "skipped": [], "errors": []}
-        ids = []
-        for raw in task_ids or []:
-            value = str(raw)
-            if value and value not in ids:
-                ids.append(value)
-        if not ids:
-            raise ValueError("请先选择任务")
+        result: dict[str, list[dict]] = {"stopped": [], "skipped": [], "errors": []}
         with self._lock:
-            self._sync_processes(current)
-            for task_id in ids:
-                task = self.store.get_task(task_id)
+            self._sync_processes()
+            tasks = {task_id: self.store.get_task(task_id) for task_id in _ids(task_ids)}
+            self._signal_batch(tasks.values())
+            for task_id, task in tasks.items():
                 if not task:
                     result["errors"].append({"task_id": task_id, "error": "任务不存在"})
                     continue
-                status = task.get("status")
+                row = {"task_id": task_id, "name": task.get("name", "")}
+                status = task["status"]
                 if status == "queued":
-                    self.store.update_runtime(
-                        task_id,
-                        status="stopped",
-                        message="已取消排队",
-                        process_id=None,
-                        pid=None,
-                        scheduled_start_ms=None,
-                        override_start_time_ms=None,
-                        ended_at=iso_now(),
-                    )
-                    result["stopped"].append({"task_id": task_id, "name": task.get("name", "")})
+                    stopped = self.store.update_runtime(
+                        task_id, expected=task, status="stopped", message="已取消排队",
+                        process_id=None, pid=None, scheduled_start_ms=None,
+                        override_start_time_ms=None, ended_at=iso_now(), end_reason="cancelled",
+                    ) is not None
+                elif status in ACTIVE_STATUSES:
+                    stopped = self._stop_worker(task)
+                else:
+                    result["skipped"].append({**row, "reason": f"当前状态为{STATUS_LABELS.get(status, status)}"})
                     continue
-                if status in ACTIVE_STATUSES:
-                    process_id = task.get("process_id")
-                    try:
-                        if process_id:
-                            self.process_manager.stop_process(process_id)
-                    except Exception as exc:
-                        logger.exception("Failed to stop process for task %s", task_id)
-                        result["errors"].append({"task_id": task_id, "error": f"停止进程失败: {exc}"})
-                        continue
-                    self.store.update_runtime(
-                        task_id,
-                        status="stopped",
-                        message="已手动停止",
-                        pid=None,
-                        ended_at=iso_now(),
-                    )
-                    result["stopped"].append({"task_id": task_id, "name": task.get("name", "")})
-                    continue
-                result["skipped"].append({
-                    "task_id": task_id, "name": task.get("name", ""),
-                    "reason": f"当前状态为{STATUS_LABELS.get(status, status)}，无需停止",
-                })
+                if stopped:
+                    result["stopped"].append(row)
+                else:
+                    result["errors"].append({**row, "error": "未能确认进程退出，请再次停止"})
         return result
 
     def stop_all(self, now_ms_value: int | None = None) -> dict:
         with self._lock:
-            self._sync_processes(self.clock() if now_ms_value is None else int(now_ms_value))
-            ids = [
-                task["task_id"] for task in self.store.list_tasks()
-                if task.get("status") in ACTIVE_STATUSES or task.get("status") == "queued"
-            ]
-            if not ids:
+            tasks = self.store.list_tasks(ACTIVE_STATUSES | {"queued"})
+            if not tasks:
                 return {"stopped": [], "skipped": [], "errors": []}
-            return self.stop_tasks(ids, now_ms_value=now_ms_value)
+            return self.stop_tasks([t["task_id"] for t in tasks], now_ms_value)
+
+    def delete_task(self, task_id: str) -> bool:
+        with self._lock:
+            task = self.store.get_task(task_id)
+            if not task:
+                return False
+            if task["status"] in ACTIVE_STATUSES | {"queued"}:
+                result = self.stop_tasks([task_id])
+                if result["errors"]:
+                    raise RuntimeError("停止任务失败，未删除")
+                task = self.store.get_task(task_id)
+                if task and task["status"] in CONFIRM_STATUSES:
+                    raise RuntimeError("停止时产生了需要核对的任务结果，已保留记录")
+            return self.store.delete_task(task_id)
 
     def cleanup_ended(self) -> list[str]:
         with self._lock:
+            self._sync_processes()
             return self.store.cleanup_ended()
 
 

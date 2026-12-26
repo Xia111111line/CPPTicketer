@@ -1,0 +1,18 @@
+[tool.ruff]
+target-version = "py311"
+line-length = 110
+extend-exclude = [".tmp", "legacy"]
+
+[tool.ruff.lint]
+select = ["E9", "E722", "F", "B006", "B008", "B012", "B023"]
+# Existing terminal/diagnostic code uses many f-strings for Rich markup.
+ignore = ["F541"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["core", "services", "infrastructure", "scheduler", "webui", "scripts", "webui_server.py"]
+ignore_missing_imports = true
+explicit_package_bases = true
+follow_imports = "silent"
+warn_unused_ignores = true
+show_error_codes = true

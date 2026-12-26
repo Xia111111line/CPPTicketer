@@ -65,5 +65,9 @@ def new_program_session():
     from curl_cffi import requests as curl_requests
 
     session = curl_requests.Session(impersonate="chrome")
-    apply_program_proxy(session)
-    return session
+    try:
+        apply_program_proxy(session)
+        return session
+    except Exception:
+        session.close()
+        raise

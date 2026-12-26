@@ -1,7 +1,6 @@
 # 把环境变量中的header，cookie转换为requests.Session
 import requests
-import json
-import socket
+from infrastructure.storage import atomic_json
 import os
 from utils.vdevice.generate_env import init, generate_random_env
 from utils.vdevice.latest import get_latest_ver
@@ -56,13 +55,17 @@ def env_to_request_session(env: dict, use_app_proxy: bool = True) -> requests.Se
     # 启用全局代理但获取失败时会抛错，避免悄悄回退到本机直连出口。
     if use_app_proxy:
         from utils.app_proxy import apply_program_proxy
-        apply_program_proxy(session)
+        try:
+            apply_program_proxy(session)
+        except Exception:
+            session.close()
+            raise
 
     # 先请求www.allcpp.cn获取基础cookie
     try:
-        session.get("https://www.allcpp.cn/", timeout=15)
+        session.get("https://www.allcpp.cn/", timeout=15, allow_redirects=False)
     except Exception as e:
-        print(f"获取基础cookie失败: {e}")
+        print(f"获取基础cookie失败: {type(e).__name__}")
 
     return session
 
@@ -122,7 +125,7 @@ def request_session_to_env(session: requests.Session) -> dict:
     return env
 
 
-def generate_environment_file(custom_name: str, proxy: str = None, exit_ip: str = None) -> str:
+def generate_environment_file(custom_name: str, proxy: str = None, exit_ip: str = None, *, root=None) -> str:
     """
     生成最新版本app的environment_xxx.json文件
     :param custom_name: 用户自定义的名称，将作为文件名的一部分
@@ -130,6 +133,13 @@ def generate_environment_file(custom_name: str, proxy: str = None, exit_ip: str 
     :param exit_ip: 出口IP地址，用于云主机多IP绑定场景
     :return: 生成的文件路径
     """
+    from webui.security import ENV_FILENAME_RE
+    filename = f"environment_{custom_name}.json"
+    if not ENV_FILENAME_RE.fullmatch(filename):
+        raise ValueError("无效的环境名称")
+    file_path = os.path.join(root or PROJECT_ROOT, filename)
+    if os.path.exists(file_path):
+        raise FileExistsError("该环境名称已存在")
     # 初始化环境列表
     init()
 
@@ -156,11 +166,5 @@ def generate_environment_file(custom_name: str, proxy: str = None, exit_ip: str 
     if exit_ip:
         env["exit_ip"] = exit_ip
 
-    # 生成文件路径
-    file_path = os.path.join(PROJECT_ROOT, f"environment_{custom_name}.json")
-
-    # 保存环境到文件
-    with open(file_path, "w", encoding="utf-8") as f:
-        json.dump(env, f, ensure_ascii=False, indent=2)
-
+    atomic_json(file_path, env, exclusive=True)
     return file_path

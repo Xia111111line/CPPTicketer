@@ -1,5 +1,4 @@
 import time
-import subprocess
 import socket
 import struct
 from typing import Optional
@@ -21,12 +20,10 @@ def get_ntp_offset(ntp_server: str = "ntp.aliyun.com") -> Optional[float]:
         NTP_DELTA = 2208988800
         NTP_QUERY = b'\x1b' + 47 * b'\0'
 
-        client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        client.settimeout(5)
-        
-        client.sendto(NTP_QUERY, (ntp_server, 123))
-        data, _ = client.recvfrom(1024)
-        client.close()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.settimeout(5)
+            client.sendto(NTP_QUERY, (ntp_server, 123))
+            data, _ = client.recvfrom(1024)
 
         if len(data) < 48:
             return None
@@ -59,10 +56,9 @@ def tc_ping(host: str, count: int = 10) -> Optional[float]:
         for i in range(count):
             start_time = time.time()
             try:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                sock.settimeout(2)
-                sock.connect((host, port))
-                sock.close()
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                    sock.settimeout(2)
+                    sock.connect((host, port))
                 end_time = time.time()
                 delay_ms = (end_time - start_time) * 1000
                 delays.append(delay_ms)

@@ -30,10 +30,10 @@ def get_latest_ver():
                 # 直接取出最新版本号
                 latest_ver = results[0].get("version")
                 if latest_ver != PROTOCAL_LATEST:
-                    rich.print("\n[yellow]检测到app版本有更新，请务必在使用前进行下单测试，以防协议失效影响下单！[/yellow]")
+                    rich.print("\n[yellow]检测到 App 版本变化，请先核对活动和票种。模拟下单仅校验本地参数。[/yellow]")
                 return latest_ver
 
     except Exception as e:
-        print(f"获取iOS版本失败: {e}")
+        print(f"获取 iOS 版本失败（{type(e).__name__}）")
 
     return None

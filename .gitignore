@@ -6,6 +6,7 @@ environment_*.json
 __pycache__/
 *.pyc
 .resale_config.json
+resale_config.json
 presale_config.json
 
 .idea/
@@ -15,8 +16,15 @@ logs/
 
 # 本地运行文件（可能包含账号 Cookie、通知 Token、代理 API 密钥）
 .tmp/
-config/
+/config/
+/backups/
+/data/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
 webui/logs/
 webui/.cppticketer.state.json
 webui/.ranarun.state.json
 tasks/
+/webui/.cppticketer.state.json.*.tmp
+/node_modules/
